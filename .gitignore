@@ -1,0 +1,16 @@
+# Environment variables / secrets
+.env
+
+# Private Bridge runtime state
+data/bridge_state.json
+
+# Node.js dependencies
+node_modules/
+
+# Logs
+*.log
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/

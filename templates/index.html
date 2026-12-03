@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1.0"
+    >
+
+    <title>Blackstar Data Bridge</title>
+
+    <meta
+        name="description"
+        content="Blackstar Data Bridge · Starship mission data collection and JSON publication layer."
+    >
+
+    <link
+        rel="stylesheet"
+        href="../static/main.css"
+    >
+
+    <link
+        rel="preconnect"
+        href="https://fonts.googleapis.com"
+    >
+
+    <link
+        rel="preconnect"
+        href="https://fonts.gstatic.com"
+        crossorigin
+    >
+
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+        rel="stylesheet"
+    >
+</head>
+
+<body>
+
+    <!-- =====================================================
+         BACKGROUND SYSTEM
+         ===================================================== -->
+
+    <div class="bs-background-grid"></div>
+    <div class="bs-background-glow"></div>
+    <div class="bs-background-noise"></div>
+
+
+    <!-- =====================================================
+         HEADER
+         ===================================================== -->
+
+    <header class="bs-header">
+
+        <a href="index.html" class="bs-brand">
+            <span class="bs-brand-mark">BLACKSTAR</span>
+            <span class="bs-brand-divider">/</span>
+            <span class="bs-brand-system">DATA BRIDGE</span>
+        </a>
+
+        <div class="bs-status">
+            <span class="bs-status-dot"></span>
+            STARSHIP
+        </div>
+
+    </header>
+
+
+    <!-- =====================================================
+         MAIN
+         ===================================================== -->
+
+    <main class="bs-main">
+
+        <!-- PAGE CONTENT -->
+        <section class="bridge-hero">
+
+            <div class="bridge-eyebrow">
+                SPACECRAFT DATA · MEDIATION LAYER
+            </div>
+
+            <h1>
+                BLACKSTAR<br>
+                <span>DATA BRIDGE</span>
+            </h1>
+
+            <p class="bridge-description">
+                A lightweight Starship data bridge that collects mission
+                observations and periodically publishes them as structured
+                JSON for Blackstar.
+            </p>
+
+        </section>
+
+
+        <section class="bridge-section">
+
+            <div class="section-label">
+                DATA FLOW
+            </div>
+
+            <div class="data-flow">
+
+                <div class="flow-node">
+
+                    <span class="flow-index">
+                        01
+                    </span>
+
+                    <strong>
+                        SPACE X
+                    </strong>
+
+                    <span>
+                        STARSHIP LIVE FEED
+                    </span>
+
+                </div>
+
+
+                <div class="flow-connector">
+                    <span>↓</span>
+                </div>
+
+
+                <div class="flow-node active">
+
+                    <span class="flow-index">
+                        02
+                    </span>
+
+                    <strong>
+                        STARSHIP.JS
+                    </strong>
+
+                    <span>
+                        TEMPORARY DATA BUFFER
+                    </span>
+
+                </div>
+
+
+                <div class="flow-connector">
+                    <span>↓</span>
+                </div>
+
+
+                <div class="flow-node">
+
+                    <span class="flow-index">
+                        03
+                    </span>
+
+                    <strong>
+                        JSON
+                    </strong>
+
+                    <span>
+                        PERIODIC DATA CHECKPOINT
+                    </span>
+
+                </div>
+
+
+                <div class="flow-connector">
+                    <span>↓</span>
+                </div>
+
+
+                <div class="flow-node">
+
+                    <span class="flow-index">
+                        04
+                    </span>
+
+                    <strong>
+                        BLACKSTAR
+                    </strong>
+
+                    <span>
+                        FETCH · RECONCILE · INGEST
+                    </span>
+
+                </div>
+
+            </div>
+
+        </section>
+
+
+        <section class="bridge-section bridge-grid-section">
+
+            <div class="info-card">
+
+                <div class="card-label">
+                    MISSION DATA
+                </div>
+
+                <h2>
+                    Temporary collection.
+                    <br>
+                    Persistent publication.
+                </h2>
+
+                <p>
+                    Starship.js collects new mission observations in memory
+                    before they are written into the published MissionData
+                    JSON checkpoint.
+                </p>
+
+            </div>
+
+
+            <div class="info-card">
+
+                <div class="card-label">
+                    BLACKSTAR INTEGRATION
+                </div>
+
+                <h2>
+                    A recovery layer.
+                    <br>
+                    Not a database.
+                </h2>
+
+                <p>
+                    Blackstar can fetch the published JSON, compare its
+                    MissionData against existing records, and insert only
+                    observations that do not already exist.
+                </p>
+
+            </div>
+
+        </section>
+
+
+        <section class="bridge-section">
+
+            <div class="section-label">
+                PUBLICATION MODEL
+            </div>
+
+            <div class="publication-panel">
+
+                <div class="publication-row">
+                    <span>INPUT</span>
+                    <strong>SPACE X STARSHIP FEED</strong>
+                </div>
+
+                <div class="publication-row">
+                    <span>PROCESS</span>
+                    <strong>STARSHIP.JS</strong>
+                </div>
+
+                <div class="publication-row">
+                    <span>BUFFER</span>
+                    <strong>IN-MEMORY MISSION DATA</strong>
+                </div>
+
+                <div class="publication-row">
+                    <span>OUTPUT</span>
+                    <strong>MISSION_DATA.JSON</strong>
+                </div>
+
+                <div class="publication-row">
+                    <span>UPDATE</span>
+                    <strong>~5 MINUTES</strong>
+                </div>
+
+            </div>
+
+        </section>
+
+
+        <section class="bridge-closing">
+
+            <div class="closing-line">
+                BRIDGE THE DATA GAP.
+            </div>
+
+            <div class="closing-subline">
+                KEEP THE MISSION HISTORY INTACT.
+            </div>
+
+        </section>
+
+    </main>
+
+
+    <!-- =====================================================
+         FOOTER
+         ===================================================== -->
+
+    <footer class="bs-footer">
+
+        <div>
+            BLACKSTAR DATA BRIDGE
+        </div>
+
+        <div>
+            STARSHIP · MISSION DATA
+        </div>
+
+    </footer>
+
+
+    <script src="../static/starship.js"></script>
+
+</body>
+
+</html>
