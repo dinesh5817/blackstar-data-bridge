@@ -3,7 +3,6 @@ const path = require("path");
 const crypto = require("crypto");
 const https = require("https");
 
-
 /*
  * =========================================================
  * BLACKSTAR DATA BRIDGE
@@ -14,9 +13,13 @@ const https = require("https");
  *    ↓
  * Fetch Starship JSON every second
  *    ↓
- * Extract MissionData
+ * Extract current vehicle observation
  *    ↓
- * Temporary pending dictionary
+ * Determine whether the mission is LIVE
+ *    ↓
+ * If LIVE, check whether MET changed
+ *    ↓
+ * Stage only NEW live-MET observations in memory
  *    ↓
  * Publication controller
  *    ↓
@@ -31,20 +34,22 @@ const https = require("https");
  * Collection:
  *   - runs every second
  *   - never waits for GitHub
- *   - stores unpublished observations in memory
+ *   - only stages observations while a flight is LIVE
+ *   - only stages when mission_time (MET) changes
  *
  * Publication:
  *   - has no fixed interval
  *   - publishes when pending data exists
  *   - verifies the public GitHub Pages JSON
  *   - only then confirms the publication locally
+ *
  * =========================================================
  */
 
 
-// =========================================================
-// CONFIGURATION
-// =========================================================
+/* =========================================================
+ * CONFIGURATION
+ * ========================================================= */
 
 const STARSHIP_DATA_URL =
     "https://sxcontent9668.blob.core.usgovcloudapi.net/" +
@@ -61,55 +66,84 @@ const GH_REPO_URL =
 const GH_PUBLIC_URL =
     "https://dinesh5817.github.io/blackstar-data-bridge/data/mission_data.json";
 
-const GITHUB_API_BASE = "https://api.github.com";
+const GITHUB_API_BASE =
+    "https://api.github.com";
 
 const GITHUB_FILE_API_URL =
     `${GITHUB_API_BASE}/repos/${GH_OWNER}/${GH_REPO}/contents/${GH_FILE_PATH}`;
 
-const GH_TOKEN = process.env.GH_TOKEN;
+const GH_TOKEN =
+    process.env.GH_TOKEN;
 
 const POLL_INTERVAL = 1000;
 const PUBLIC_VERIFICATION_INTERVAL = 1000;
 
 const MISSION_DATA_PATH =
-    path.join(__dirname, "../data/mission_data.json");
+    path.join(
+        __dirname,
+        "../data/mission_data.json"
+    );
 
 const BRIDGE_STATE_PATH =
-    path.join(__dirname, "../data/bridge_state.json");
+    path.join(
+        __dirname,
+        "../data/bridge_state.json"
+    );
 
 
-// =========================================================
-// RUNTIME STATE
-// =========================================================
+/* =========================================================
+ * RUNTIME STATE
+ * ========================================================= */
 
 /*
  * Pending MissionData.
  *
- * This contains ONLY observations that have not yet been
- * confirmed as part of a successfully published JSON.
+ * ONLY observations that have not yet been confirmed as part
+ * of a successfully published JSON.
  *
  * Key:
- *   vehicle_key|gps_time|source_generation_time
  *
- * Value:
- *   MissionData object
+ *   vehicle_key|gh_launch_id|mission_time
+ *
+ * The mission_time component is intentional because the
+ * collection rule is based on MET changing.
  */
-const pendingMissionData = new Map();
+const pendingMissionData =
+    new Map();
+
+
+/*
+ * Runtime state for each currently observed vehicle.
+ *
+ * This state is private to the Bridge.
+ *
+ * lastMissionTime:
+ *   Latest MET observed from the feed.
+ *
+ * lastStagedMissionTime:
+ *   Latest MET that was actually accepted into
+ *   pendingMissionData.
+ *
+ * ghLaunchId:
+ *   Identity of the current Starship flight.
+ */
+const vehicleRuntimeState =
+    new Map();
+
 
 let publicationInProgress = false;
 
 let lastSuccessfulPublicationHash = null;
 
-let currentGhLaunchId = null;
-let lastMissionTime = null;
 
-
-// =========================================================
-// BASIC UTILITIES
-// =========================================================
+/* =========================================================
+ * BASIC UTILITIES
+ * ========================================================= */
 
 function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise(
+        resolve => setTimeout(resolve, ms)
+    );
 }
 
 
@@ -121,37 +155,66 @@ function sha256(text) {
 }
 
 
+/* =========================================================
+ * LOCAL DATA FILES
+ * ========================================================= */
+
 function ensureDataFiles() {
-    const dataDirectory = path.dirname(MISSION_DATA_PATH);
+    const dataDirectory =
+        path.dirname(
+            MISSION_DATA_PATH
+        );
 
     if (!fs.existsSync(dataDirectory)) {
-        fs.mkdirSync(dataDirectory, { recursive: true });
+        fs.mkdirSync(
+            dataDirectory,
+            {
+                recursive: true
+            }
+        );
     }
+
 
     if (!fs.existsSync(MISSION_DATA_PATH)) {
         fs.writeFileSync(
             MISSION_DATA_PATH,
-            JSON.stringify({
-                mission: "starship",
-                mission_data: []
-            }, null, 2)
+            JSON.stringify(
+                {
+                    mission: "starship",
+                    mission_data: []
+                },
+                null,
+                2
+            )
         );
     }
+
 
     if (!fs.existsSync(BRIDGE_STATE_PATH)) {
         fs.writeFileSync(
             BRIDGE_STATE_PATH,
-            JSON.stringify({
-                last_successful_publication_hash: null,
-                last_successful_publication_at: null
-            }, null, 2)
+            JSON.stringify(
+                {
+                    last_successful_publication_hash:
+                        null,
+
+                    last_successful_publication_at:
+                        null
+                },
+                null,
+                2
+            )
         );
     }
 }
 
 
 function loadPublishedMissionData() {
-    const raw = fs.readFileSync(MISSION_DATA_PATH, "utf8");
+    const raw =
+        fs.readFileSync(
+            MISSION_DATA_PATH,
+            "utf8"
+        );
 
     if (!raw.trim()) {
         return {
@@ -160,7 +223,10 @@ function loadPublishedMissionData() {
         };
     }
 
-    const parsed = JSON.parse(raw);
+
+    const parsed =
+        JSON.parse(raw);
+
 
     if (!Array.isArray(parsed.mission_data)) {
         throw new Error(
@@ -168,19 +234,28 @@ function loadPublishedMissionData() {
         );
     }
 
+
     return parsed;
 }
 
 
 function loadBridgeState() {
-    const raw = fs.readFileSync(BRIDGE_STATE_PATH, "utf8");
+    const raw =
+        fs.readFileSync(
+            BRIDGE_STATE_PATH,
+            "utf8"
+        );
 
     if (!raw.trim()) {
         return {
-            last_successful_publication_hash: null,
-            last_successful_publication_at: null
+            last_successful_publication_hash:
+                null,
+
+            last_successful_publication_at:
+                null
         };
     }
+
 
     return JSON.parse(raw);
 }
@@ -189,7 +264,11 @@ function loadBridgeState() {
 function saveBridgeState(state) {
     fs.writeFileSync(
         BRIDGE_STATE_PATH,
-        JSON.stringify(state, null, 2)
+        JSON.stringify(
+            state,
+            null,
+            2
+        )
     );
 }
 
@@ -197,60 +276,124 @@ function saveBridgeState(state) {
 function savePublishedMissionData(data) {
     fs.writeFileSync(
         MISSION_DATA_PATH,
-        JSON.stringify(data, null, 2)
+        JSON.stringify(
+            data,
+            null,
+            2
+        )
     );
 }
 
 
-// =========================================================
-// HTTP
-// =========================================================
+/* =========================================================
+ * HTTP
+ * ========================================================= */
 
-function httpRequest(url, options = {}, body = null) {
-    return new Promise((resolve, reject) => {
-        const parsed = new URL(url);
+function httpRequest(
+    url,
+    options = {},
+    body = null
+) {
+    return new Promise(
+        (resolve, reject) => {
 
-        const requestOptions = {
-            hostname: parsed.hostname,
-            port: parsed.port || 443,
-            path: `${parsed.pathname}${parsed.search}`,
-            method: options.method || "GET",
-            headers: {
-                "User-Agent": "Blackstar-Data-Bridge",
-                "Accept": "application/json",
-                ...(options.headers || {})
+            const parsed =
+                new URL(url);
+
+
+            const requestOptions = {
+                hostname:
+                    parsed.hostname,
+
+                port:
+                    parsed.port || 443,
+
+                path:
+                    `${parsed.pathname}${parsed.search}`,
+
+                method:
+                    options.method || "GET",
+
+                headers: {
+                    "User-Agent":
+                        "Blackstar-Data-Bridge",
+
+                    "Accept":
+                        "application/json",
+
+                    ...(options.headers || {})
+                }
+            };
+
+
+            const req =
+                https.request(
+                    requestOptions,
+                    res => {
+
+                        let responseBody =
+                            "";
+
+
+                        res.on(
+                            "data",
+                            chunk => {
+                                responseBody +=
+                                    chunk;
+                            }
+                        );
+
+
+                        res.on(
+                            "end",
+                            () => {
+
+                                resolve({
+                                    statusCode:
+                                        res.statusCode,
+
+                                    headers:
+                                        res.headers,
+
+                                    body:
+                                        responseBody
+                                });
+
+                            }
+                        );
+
+                    }
+                );
+
+
+            req.on(
+                "error",
+                reject
+            );
+
+
+            if (body !== null) {
+                req.write(body);
             }
-        };
 
-        const req = https.request(requestOptions, res => {
-            let responseBody = "";
 
-            res.on("data", chunk => {
-                responseBody += chunk;
-            });
+            req.end();
 
-            res.on("end", () => {
-                resolve({
-                    statusCode: res.statusCode,
-                    headers: res.headers,
-                    body: responseBody
-                });
-            });
-        });
-
-        req.on("error", reject);
-
-        if (body !== null) {
-            req.write(body);
         }
-
-        req.end();
-    });
+    );
 }
 
 
-async function fetchJson(url, options = {}) {
-    const response = await httpRequest(url, options);
+async function fetchJson(
+    url,
+    options = {}
+) {
+    const response =
+        await httpRequest(
+            url,
+            options
+        );
+
 
     if (
         response.statusCode < 200 ||
@@ -261,66 +404,123 @@ async function fetchJson(url, options = {}) {
         );
     }
 
-    return JSON.parse(response.body);
+
+    return JSON.parse(
+        response.body
+    );
 }
 
 
-// =========================================================
-// SPACE X DATA
-// =========================================================
+/* =========================================================
+ * SPACE X DATA
+ * ========================================================= */
 
 async function fetchStarshipFeed() {
-    return fetchJson(STARSHIP_DATA_URL);
+    return fetchJson(
+        STARSHIP_DATA_URL
+    );
 }
 
 
-function extractVehicleData(payload) {
-    const metadata = payload.metadata || {};
+function extractVehicleData(
+    payload
+) {
+    const metadata =
+        payload.metadata || {};
+
 
     const sourceGenerationTime =
-        metadata.generation_time ?? null;
+        metadata.generation_time ??
+        null;
+
 
     const trajectoryVersion =
-        metadata.trajectory_version ?? null;
+        metadata.trajectory_version ??
+        null;
+
 
     const vehicles = [];
 
-    for (const [vehicleKey, vehiclePayload] of Object.entries(payload)) {
 
-        if (vehicleKey === "metadata") {
-            continue;
-        }
+    for (
+        const [
+            vehicleKey,
+            vehiclePayload
+        ]
+        of Object.entries(payload)
+    ) {
 
         if (
-            !vehiclePayload ||
-            typeof vehiclePayload !== "object"
+            vehicleKey === "metadata"
         ) {
             continue;
         }
 
+
+        if (
+            !vehiclePayload ||
+            typeof vehiclePayload !==
+                "object"
+        ) {
+            continue;
+        }
+
+
+        /*
+         * SpaceX exposes the currently
+         * tracked state under "current".
+         */
+        const current =
+            vehiclePayload.current;
+
+
+        if (
+            !current ||
+            typeof current !==
+                "object"
+        ) {
+            continue;
+        }
+
+
         const gpsTime =
-            vehiclePayload.gps_time ?? null;
+            current.gps_time ??
+            null;
+
 
         const missionTime =
-            vehiclePayload.mission_time ?? null;
+            current.mission_time ??
+            null;
+
 
         const altitude =
-            vehiclePayload.altitude ?? null;
+            current.altitude ??
+            null;
+
 
         const speed =
-            vehiclePayload.speed ?? null;
+            current.speed ??
+            null;
+
 
         const latitude =
-            vehiclePayload.latitude ?? null;
+            current.latitude ??
+            null;
+
 
         const longitude =
-            vehiclePayload.longitude ?? null;
+            current.longitude ??
+            null;
+
 
         const rEcef =
-            vehiclePayload.r_ecef || {};
+            current.r_ecef ||
+            {};
+
 
         vehicles.push({
-            vehicle_key: vehicleKey,
+            vehicle_key:
+                vehicleKey,
 
             source_generation_time:
                 sourceGenerationTime,
@@ -347,148 +547,389 @@ function extractVehicleData(payload) {
                 longitude,
 
             ecef_x:
-                rEcef.x ?? null,
+                Array.isArray(rEcef)
+                    ? (
+                        rEcef[0] ??
+                        null
+                    )
+                    : (
+                        rEcef.x ??
+                        null
+                    ),
 
             ecef_y:
-                rEcef.y ?? null,
+                Array.isArray(rEcef)
+                    ? (
+                        rEcef[1] ??
+                        null
+                    )
+                    : (
+                        rEcef.y ??
+                        null
+                    ),
 
             ecef_z:
-                rEcef.z ?? null,
+                Array.isArray(rEcef)
+                    ? (
+                        rEcef[2] ??
+                        null
+                    )
+                    : (
+                        rEcef.z ??
+                        null
+                    ),
 
             trajectory:
-                vehiclePayload.trajectory ?? null,
+                vehiclePayload.trajectory ??
+                null,
 
             raw_vehicle_data:
                 vehiclePayload
         });
+
     }
+
 
     return vehicles;
 }
 
 
-// =========================================================
-// GH LAUNCH ID
-// =========================================================
+/* =========================================================
+ * VEHICLE RUNTIME STATE
+ * ========================================================= */
 
-function generateGhLaunchId(gpsTime) {
+function getVehicleRuntimeState(
+    vehicleKey
+) {
+    if (
+        !vehicleRuntimeState.has(
+            vehicleKey
+        )
+    ) {
+
+        vehicleRuntimeState.set(
+            vehicleKey,
+            {
+                lastMissionTime:
+                    null,
+
+                lastStagedMissionTime:
+                    null,
+
+                ghLaunchId:
+                    null
+            }
+        );
+
+    }
+
+
+    return vehicleRuntimeState.get(
+        vehicleKey
+    );
+}
+
+
+/* =========================================================
+ * LIVE MISSION DETECTION
+ * ========================================================= */
+
+/*
+ * A mission is considered LIVE for collection purposes when
+ * its MET is actively progressing, or when a new flight epoch
+ * at MET 0 is observed.
+ *
+ * This deliberately does NOT use:
+ *
+ *     speed > 0
+ *
+ * because a spacecraft can be live while its speed is zero.
+ *
+ * The important signal for this Bridge is mission-time
+ * progression.
+ */
+function isMissionLive(
+    vehicle
+) {
+    const state =
+        getVehicleRuntimeState(
+            vehicle.vehicle_key
+        );
+
+
+    const missionTime =
+        vehicle.mission_time;
+
+
+    if (
+        missionTime === null ||
+        missionTime === undefined
+    ) {
+        return false;
+    }
+
+
+    const currentMET =
+        Number(missionTime);
+
+
+    if (
+        !Number.isFinite(
+            currentMET
+        )
+    ) {
+        return false;
+    }
+
+
+    /*
+     * MET 0 represents a new flight epoch.
+     */
+    if (
+        currentMET === 0
+    ) {
+        return true;
+    }
+
+
+    /*
+     * If MET is advancing compared with
+     * the previous feed observation,
+     * the mission is actively progressing.
+     */
+    if (
+        state.lastMissionTime !== null &&
+        currentMET >
+            Number(
+                state.lastMissionTime
+            )
+    ) {
+        return true;
+    }
+
+
+    /*
+     * Same MET:
+     *
+     * no new mission-time progress,
+     * therefore nothing should be staged.
+     */
+    return false;
+}
+
+
+/* =========================================================
+ * GH LAUNCH ID
+ * ========================================================= */
+
+function generateGhLaunchId(
+    gpsTime
+) {
     return `gh_starship_${gpsTime}`;
 }
 
 
-function resolveGhLaunchId(vehicles) {
+/*
+ * Resolve the identity of the current flight.
+ *
+ * New flight:
+ *
+ *     previous MET > 0
+ *             ↓
+ *        current MET = 0
+ *
+ * When this occurs, a NEW gh_launch_id is created.
+ *
+ * If the Bridge starts in the middle of a currently
+ * progressing flight, it can establish an identity when
+ * it first observes MET advancing.
+ */
+function resolveGhLaunchId(
+    vehicle
+) {
+    const state =
+        getVehicleRuntimeState(
+            vehicle.vehicle_key
+        );
 
-    /*
-     * A new flight is identified by the transition:
-     *
-     * previous mission_time > 0
-     *          ↓
-     * current mission_time == 0
-     *
-     * The bridge sees this directly because it continuously
-     * consumes the SpaceX feed.
-     */
 
-    const latestVehicle =
-        [...vehicles]
-            .sort(
-                (a, b) =>
-                    (b.source_generation_time || 0) -
-                    (a.source_generation_time || 0)
-            )[0];
+    const missionTime =
+        vehicle.mission_time;
 
-    if (!latestVehicle) {
+
+    if (
+        missionTime === null ||
+        missionTime === undefined
+    ) {
         return null;
     }
 
-    const missionTime =
-        latestVehicle.mission_time;
 
-    const isEpoch =
-        missionTime !== null &&
-        missionTime !== undefined &&
-        Number(missionTime) === 0;
+    const currentMET =
+        Number(missionTime);
 
-    const hadPreviousMissionTime =
-        lastMissionTime !== null &&
-        Number(lastMissionTime) > 0;
 
     if (
-        isEpoch &&
-        hadPreviousMissionTime
+        !Number.isFinite(
+            currentMET
+        )
     ) {
-        currentGhLaunchId =
-            generateGhLaunchId(
-                latestVehicle.gps_time
-            );
+        return null;
     }
 
+
+    const previousMET =
+        state.lastMissionTime === null
+            ? null
+            : Number(
+                state.lastMissionTime
+            );
+
+
+    /*
+     * New flight epoch.
+     */
+    const isNewFlightEpoch =
+        currentMET === 0 &&
+        previousMET !== null &&
+        previousMET > 0;
+
+
     if (
-        currentGhLaunchId === null &&
-        isEpoch
+        isNewFlightEpoch
     ) {
+
+        state.ghLaunchId =
+            generateGhLaunchId(
+                vehicle.gps_time
+            );
+
+
         /*
-         * Handles the first observed flight epoch after
-         * bridge startup.
+         * MET 0 belongs to the new flight.
          */
-        currentGhLaunchId =
-            generateGhLaunchId(
-                latestVehicle.gps_time
-            );
+        state.lastStagedMissionTime =
+            null;
+
     }
 
+
+    /*
+     * Bridge startup directly on MET 0.
+     */
     if (
-        missionTime !== null &&
-        missionTime !== undefined
+        state.ghLaunchId === null &&
+        currentMET === 0
     ) {
-        lastMissionTime = missionTime;
+
+        state.ghLaunchId =
+            generateGhLaunchId(
+                vehicle.gps_time
+            );
+
     }
 
-    return currentGhLaunchId;
+
+    /*
+     * Bridge startup in the middle of a
+     * currently progressing flight.
+     *
+     * If MET advances and no flight identity
+     * exists yet, establish one from this
+     * first confirmed live observation.
+     */
+    if (
+        state.ghLaunchId === null &&
+        previousMET !== null &&
+        currentMET > previousMET
+    ) {
+
+        state.ghLaunchId =
+            generateGhLaunchId(
+                vehicle.gps_time
+            );
+
+    }
+
+
+    return state.ghLaunchId;
 }
 
 
-// =========================================================
-// MISSION DATA IDENTITY
-// =========================================================
+/* =========================================================
+ * MISSION DATA IDENTITY
+ * ========================================================= */
 
-function missionDataKey(data) {
+function missionDataKey(
+    data
+) {
     return [
         data.vehicle_key,
-        data.gps_time,
-        data.source_generation_time
+        data.gh_launch_id,
+        data.mission_time
     ].join("|");
 }
 
 
-function addPendingMissionData(data) {
-    const key = missionDataKey(data);
+function addPendingMissionData(
+    data
+) {
+    const key =
+        missionDataKey(
+            data
+        );
 
-    if (!pendingMissionData.has(key)) {
-        pendingMissionData.set(key, data);
+
+    if (
+        !pendingMissionData.has(
+            key
+        )
+    ) {
+
+        pendingMissionData.set(
+            key,
+            data
+        );
+
+
+        return true;
+
     }
+
+
+    return false;
 }
 
 
-// =========================================================
-// PUBLIC JSON SERIALIZATION
-// =========================================================
+/* =========================================================
+ * PUBLIC JSON SERIALIZATION
+ * ========================================================= */
 
-function serializeMissionData(data) {
-    return JSON.stringify(data, null, 2);
+function serializeMissionData(
+    data
+) {
+    return JSON.stringify(
+        data,
+        null,
+        2
+    );
 }
 
 
 function buildPublicationSnapshot() {
-
     const published =
         loadPublishedMissionData();
 
+
     const pending =
-        [...pendingMissionData.values()];
+        [
+            ...pendingMissionData.values()
+        ];
+
 
     return {
-        mission: "starship",
+        mission:
+            "starship",
 
         mission_data: [
             ...published.mission_data,
@@ -498,9 +939,9 @@ function buildPublicationSnapshot() {
 }
 
 
-// =========================================================
-// GITHUB API
-// =========================================================
+/* =========================================================
+ * GITHUB API
+ * ========================================================= */
 
 function githubHeaders() {
     if (!GH_TOKEN) {
@@ -509,11 +950,19 @@ function githubHeaders() {
         );
     }
 
+
     return {
-        "Authorization": `Bearer ${GH_TOKEN}`,
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "Content-Type": "application/json"
+        "Authorization":
+            `Bearer ${GH_TOKEN}`,
+
+        "Accept":
+            "application/vnd.github+json",
+
+        "X-GitHub-Api-Version":
+            "2022-11-28",
+
+        "Content-Type":
+            "application/json"
     };
 }
 
@@ -522,32 +971,51 @@ async function getGitHubFile() {
     return fetchJson(
         `${GITHUB_FILE_API_URL}?ref=${encodeURIComponent(GH_BRANCH)}`,
         {
-            headers: githubHeaders()
+            headers:
+                githubHeaders()
         }
     );
 }
 
 
-async function publishToGitHub(content, currentFileSha) {
+async function publishToGitHub(
+    content,
+    currentFileSha
+) {
+    const body =
+        JSON.stringify({
+            message:
+                "Update Starship mission telemetry",
 
-    const body = JSON.stringify({
-        message: "Update Starship mission telemetry",
-        content: Buffer
-            .from(content, "utf8")
-            .toString("base64"),
-        branch: GH_BRANCH,
-        sha: currentFileSha
-    });
+            content:
+                Buffer
+                    .from(
+                        content,
+                        "utf8"
+                    )
+                    .toString("base64"),
+
+            branch:
+                GH_BRANCH,
+
+            sha:
+                currentFileSha
+        });
+
 
     const response =
         await httpRequest(
             GITHUB_FILE_API_URL,
             {
-                method: "PUT",
-                headers: githubHeaders()
+                method:
+                    "PUT",
+
+                headers:
+                    githubHeaders()
             },
             body
         );
+
 
     if (
         response.statusCode < 200 ||
@@ -559,27 +1027,35 @@ async function publishToGitHub(content, currentFileSha) {
         );
     }
 
-    return JSON.parse(response.body);
+
+    return JSON.parse(
+        response.body
+    );
 }
 
 
-// =========================================================
-// PUBLIC GITHUB PAGES VERIFICATION
-// =========================================================
+/* =========================================================
+ * PUBLIC GITHUB PAGES VERIFICATION
+ * ========================================================= */
 
 async function fetchPublicMissionData() {
-
     const response =
         await httpRequest(
             GH_PUBLIC_URL,
             {
-                method: "GET",
+                method:
+                    "GET",
+
                 headers: {
-                    "User-Agent": "Blackstar-Data-Bridge",
-                    "Accept": "application/json"
+                    "User-Agent":
+                        "Blackstar-Data-Bridge",
+
+                    "Accept":
+                        "application/json"
                 }
             }
         );
+
 
     if (
         response.statusCode < 200 ||
@@ -590,6 +1066,7 @@ async function fetchPublicMissionData() {
         );
     }
 
+
     return response.body;
 }
 
@@ -597,7 +1074,6 @@ async function fetchPublicMissionData() {
 async function waitForPublicConfirmation(
     expectedContentHash
 ) {
-
     while (true) {
 
         try {
@@ -605,217 +1081,383 @@ async function waitForPublicConfirmation(
             const publicContent =
                 await fetchPublicMissionData();
 
-            const publicHash =
-                sha256(publicContent);
 
-            if (publicHash === expectedContentHash) {
+            const publicHash =
+                sha256(
+                    publicContent
+                );
+
+
+            if (
+                publicHash ===
+                expectedContentHash
+            ) {
                 return true;
             }
 
-        } catch (error) {
+        }
+        catch (error) {
 
             console.error(
                 "Public verification attempt failed:",
                 error.message
             );
+
         }
+
 
         await sleep(
             PUBLIC_VERIFICATION_INTERVAL
         );
+
     }
 }
 
 
-// =========================================================
-// PENDING DATA RECONCILIATION
-// =========================================================
+/* =========================================================
+ * PENDING DATA RECONCILIATION
+ * ========================================================= */
 
 function removeConfirmedPendingData(
     pendingSnapshot
 ) {
-
-    for (const [key] of pendingSnapshot) {
+    for (
+        const [key]
+        of pendingSnapshot
+    ) {
 
         /*
-         * Only delete the exact observations that were part
-         * of the publication that has now been verified.
+         * Only delete the exact observations
+         * that were included in the confirmed
+         * publication.
          *
-         * Anything that arrived after the snapshot remains
-         * pending.
+         * Anything that arrived after the
+         * publication snapshot remains pending.
          */
-        pendingMissionData.delete(key);
+        pendingMissionData.delete(
+            key
+        );
+
     }
 }
 
 
-// =========================================================
-// PUBLICATION
-// =========================================================
+/* =========================================================
+ * PUBLICATION
+ * ========================================================= */
 
 async function publishPendingData() {
 
-    if (publicationInProgress) {
+    if (
+        publicationInProgress
+    ) {
         return;
     }
 
-    if (pendingMissionData.size === 0) {
+
+    if (
+        pendingMissionData.size === 0
+    ) {
         return;
     }
 
-    publicationInProgress = true;
+
+    publicationInProgress =
+        true;
+
 
     try {
 
         /*
-         * Freeze exactly what belongs to this publication.
-         *
-         * New telemetry arriving while GitHub Pages propagates
-         * remains in pendingMissionData for the next publication.
+         * Freeze exactly what belongs
+         * to this publication.
          */
         const pendingSnapshot =
-            new Map(pendingMissionData);
+            new Map(
+                pendingMissionData
+            );
+
 
         const publicationSnapshot =
             buildPublicationSnapshot();
+
 
         const publicationContent =
             serializeMissionData(
                 publicationSnapshot
             );
 
+
         const publicationHash =
-            sha256(publicationContent);
+            sha256(
+                publicationContent
+            );
+
 
         console.log(
             `Preparing publication: ` +
             `${pendingSnapshot.size} new observations`
         );
 
-        // -----------------------------------------------------
-        // Get current GitHub file SHA
-        // -----------------------------------------------------
 
+        /*
+         * Get the current GitHub file SHA.
+         */
         const githubFile =
             await getGitHubFile();
+
 
         const currentFileSha =
             githubFile.sha;
 
-        // -----------------------------------------------------
-        // Publish complete JSON
-        // -----------------------------------------------------
 
+        /*
+         * Publish the complete JSON.
+         */
         await publishToGitHub(
             publicationContent,
             currentFileSha
         );
 
+
         console.log(
             "GitHub accepted publication."
         );
 
-        // -----------------------------------------------------
-        // Verify GitHub Pages
-        // -----------------------------------------------------
 
+        /*
+         * Verify that GitHub Pages is serving
+         * exactly the content we published.
+         */
         console.log(
             "Waiting for GitHub Pages propagation..."
         );
+
 
         await waitForPublicConfirmation(
             publicationHash
         );
 
+
         console.log(
             "Public JSON confirmed."
         );
 
-        // -----------------------------------------------------
-        // Commit confirmed publication locally
-        // -----------------------------------------------------
 
+        /*
+         * Commit the confirmed publication
+         * to local mission_data.json.
+         */
         savePublishedMissionData(
             publicationSnapshot
         );
 
+
         const state =
             loadBridgeState();
+
 
         state.last_successful_publication_hash =
             publicationHash;
 
+
         state.last_successful_publication_at =
             new Date().toISOString();
 
-        saveBridgeState(state);
+
+        saveBridgeState(
+            state
+        );
+
 
         lastSuccessfulPublicationHash =
             publicationHash;
 
-        // -----------------------------------------------------
-        // Remove only the frozen pending batch
-        // -----------------------------------------------------
 
+        /*
+         * Remove only the exact frozen
+         * pending batch.
+         */
         removeConfirmedPendingData(
             pendingSnapshot
         );
+
 
         console.log(
             `Publication confirmed. ` +
             `${pendingSnapshot.size} observations committed.`
         );
 
-    } catch (error) {
+    }
+    catch (error) {
 
         /*
-         * IMPORTANT:
-         *
-         * Pending data is NOT cleared on failure.
-         *
-         * The observations remain in memory and can be
-         * included in the next publication attempt.
+         * Pending data is NOT cleared
+         * when publication fails.
          */
         console.error(
             "Publication failed:",
             error.message
         );
 
-    } finally {
+    }
+    finally {
 
-        publicationInProgress = false;
+        publicationInProgress =
+            false;
+
     }
 }
 
 
-// =========================================================
-// COLLECTION
-// =========================================================
+/* =========================================================
+ * COLLECTION
+ * ========================================================= */
 
 async function collectOnce() {
 
     try {
 
+        /*
+         * Fetch SpaceX every second.
+         */
         const payload =
             await fetchStarshipFeed();
 
-        const vehicles =
-            extractVehicleData(payload);
 
-        if (vehicles.length === 0) {
-            console.warn(
-                "Starship feed returned no vehicle data."
+        /*
+         * Extract the currently tracked
+         * vehicle observations.
+         */
+        const vehicles =
+            extractVehicleData(
+                payload
             );
+
+
+        if (
+            vehicles.length === 0
+        ) {
+
+            console.warn(
+                "Starship feed returned no current vehicle data."
+            );
+
             return;
         }
 
-        const ghLaunchId =
-            resolveGhLaunchId(vehicles);
 
-        for (const vehicle of vehicles) {
+        let stagedCount = 0;
 
+
+        for (
+            const vehicle
+            of vehicles
+        ) {
+
+            const state =
+                getVehicleRuntimeState(
+                    vehicle.vehicle_key
+                );
+
+
+            /*
+             * Determine LIVE state before
+             * updating runtime state.
+             */
+            const missionLive =
+                isMissionLive(
+                    vehicle
+                );
+
+
+            /*
+             * Resolve flight identity.
+             *
+             * This can create a new gh_launch_id
+             * when a new flight epoch is detected.
+             */
+            const ghLaunchId =
+                resolveGhLaunchId(
+                    vehicle
+                );
+
+
+            /*
+             * Remember the latest MET seen.
+             *
+             * This is private Bridge runtime
+             * state only.
+             */
+            state.lastMissionTime =
+                vehicle.mission_time;
+
+
+            /*
+             * -------------------------------------------------
+             * GATE 1: MISSION MUST BE LIVE
+             * -------------------------------------------------
+             */
+            if (!missionLive) {
+                continue;
+            }
+
+
+            /*
+             * -------------------------------------------------
+             * GATE 2: FLIGHT IDENTITY MUST EXIST
+             * -------------------------------------------------
+             */
+            if (
+                ghLaunchId === null
+            ) {
+                continue;
+            }
+
+
+            const currentMET =
+                vehicle.mission_time;
+
+
+            /*
+             * -------------------------------------------------
+             * GATE 3: MET MUST EXIST
+             * -------------------------------------------------
+             */
+            if (
+                currentMET === null ||
+                currentMET === undefined
+            ) {
+                continue;
+            }
+
+
+            /*
+             * -------------------------------------------------
+             * GATE 4: MET MUST HAVE CHANGED
+             * -------------------------------------------------
+             *
+             * Repeated feed responses with the same
+             * MET are ignored.
+             */
+            if (
+                state.lastStagedMissionTime !== null &&
+                Number(currentMET) ===
+                    Number(
+                        state.lastStagedMissionTime
+                    )
+            ) {
+                continue;
+            }
+
+
+            /*
+             * Build the MissionData observation.
+             */
             const missionData = {
-                mission: "starship",
+
+                mission:
+                    "starship",
 
                 gh_launch_id:
                     ghLaunchId,
@@ -833,7 +1475,7 @@ async function collectOnce() {
                     vehicle.gps_time,
 
                 mission_time:
-                    vehicle.mission_time,
+                    currentMET,
 
                 altitude:
                     vehicle.altitude,
@@ -863,78 +1505,188 @@ async function collectOnce() {
                     vehicle.raw_vehicle_data
             };
 
-            addPendingMissionData(
-                missionData
-            );
+
+            /*
+             * Add only genuinely new
+             * live-MET data to the pending
+             * dictionary.
+             */
+            const added =
+                addPendingMissionData(
+                    missionData
+                );
+
+
+            if (
+                added
+            ) {
+
+                state.lastStagedMissionTime =
+                    currentMET;
+
+
+                stagedCount++;
+
+            }
+
         }
 
-        console.log(
-            `Collected ${vehicles.length} vehicle observation(s). ` +
-            `Pending: ${pendingMissionData.size}`
-        );
 
-    } catch (error) {
+        /*
+         * The log now distinguishes:
+         *
+         * feed collection
+         * from
+         * actual staging.
+         */
+        if (
+            stagedCount > 0
+        ) {
+
+            console.log(
+                `Staged ${stagedCount} ` +
+                `live MET observation(s). ` +
+                `Pending: ${pendingMissionData.size}`
+            );
+
+        }
+        else {
+
+            console.log(
+                "Feed checked. " +
+                "No new live-MET observation to stage."
+            );
+
+        }
+
+    }
+    catch (error) {
 
         console.error(
             "Collection failed:",
             error.message
         );
+
     }
 }
 
 
-// =========================================================
-// STARTUP
-// =========================================================
+/* =========================================================
+ * STARTUP
+ * ========================================================= */
 
 async function startup() {
 
     ensureDataFiles();
 
+
     const state =
         loadBridgeState();
+
 
     lastSuccessfulPublicationHash =
         state.last_successful_publication_hash;
 
+
     if (!GH_TOKEN) {
+
         throw new Error(
             "GH_TOKEN is missing. " +
             "Load it from .env before starting the bridge."
         );
+
     }
 
-    console.log("");
-    console.log("==============================================");
-    console.log("BLACKSTAR DATA BRIDGE");
-    console.log("Starship Mission Data Collector");
-    console.log("==============================================");
-    console.log("");
-    console.log(`Source: ${STARSHIP_DATA_URL}`);
-    console.log(`Repository: ${GH_REPO_URL}`);
-    console.log(`Public JSON: ${GH_PUBLIC_URL}`);
-    console.log("");
-    console.log("Collection interval: 1 second");
-    console.log("Publication interval: event-driven");
+
     console.log("");
 
+
+    console.log(
+        "=============================================="
+    );
+
+
+    console.log(
+        "BLACKSTAR DATA BRIDGE"
+    );
+
+
+    console.log(
+        "Starship Mission Data Collector"
+    );
+
+
+    console.log(
+        "=============================================="
+    );
+
+
+    console.log("");
+
+
+    console.log(
+        `Source: ${STARSHIP_DATA_URL}`
+    );
+
+
+    console.log(
+        `Repository: ${GH_REPO_URL}`
+    );
+
+
+    console.log(
+        `Public JSON: ${GH_PUBLIC_URL}`
+    );
+
+
+    console.log("");
+
+
+    console.log(
+        "Collection interval: 1 second"
+    );
+
+
+    console.log(
+        "Staging rule: LIVE + changed MET"
+    );
+
+
+    console.log(
+        "Publication interval: event-driven"
+    );
+
+
+    console.log("");
+
+
     /*
-     * Collection and publication run independently.
+     * Initial collection.
      */
     await collectOnce();
 
+
+    /*
+     * Continuous SpaceX collection.
+     */
     setInterval(
         collectOnce,
         POLL_INTERVAL
     );
 
+
     /*
      * Publication controller.
      *
-     * This does NOT mean "publish every second."
-     * It simply checks whether there is pending work.
+     * This checks for pending work every second,
+     * but it does NOT mean the JSON is published
+     * every second.
      *
-     * publicationInProgress prevents overlapping publications.
+     * No pending data:
+     *     no publication.
+     *
+     * Pending data:
+     *     attempt publication.
      */
     setInterval(
         publishPendingData,
@@ -943,14 +1695,30 @@ async function startup() {
 }
 
 
-startup().catch(error => {
+/* =========================================================
+ * START
+ * ========================================================= */
 
-    console.error("");
-    console.error(
-        "BLACKSTAR DATA BRIDGE FAILED TO START"
-    );
-    console.error(error.message);
-    console.error("");
+startup().catch(
+    error => {
 
-    process.exit(1);
-});
+        console.error("");
+
+
+        console.error(
+            "BLACKSTAR DATA BRIDGE FAILED TO START"
+        );
+
+
+        console.error(
+            error.message
+        );
+
+
+        console.error("");
+
+
+        process.exit(1);
+
+    }
+);
